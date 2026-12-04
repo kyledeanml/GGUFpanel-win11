@@ -1,0 +1,18 @@
+[Desktop Entry]
+Name=GGUFpanel
+Comment=GGUF model inspector, multi-format model browser, and local LLM studio for Linux Mint
+GenericName=GGUF LLM Studio
+Exec=run.sh %F
+Icon=ggufpanel
+Terminal=false
+Type=Application
+Categories=GTK;GNOME;Development;Utility;
+MimeType=application/octet-stream;application/x-gguf;
+StartupNotify=true
+StartupWMClass=ggufpanel
+Keywords=gguf;llm;ai;chat;llama;model;inspector;cuda;gpu;studio;
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=Open a New Window
+Exec=run.sh
