@@ -573,6 +573,11 @@ class GGUFEngine:
 
         cmd = [safe_sd_cli, model_flag, safe_model]
 
+        allowed_comp_keys = (
+            set(profile.required_components) | set(profile.optional_components)
+            if profile
+            else None
+        )
         comp_flags = [
             ("vae", "--vae"),
             ("llm", "--llm"),
@@ -582,6 +587,8 @@ class GGUFEngine:
             ("t5xxl", "--t5xxl"),
         ]
         for key, flag in comp_flags:
+            if allowed_comp_keys is not None and key not in allowed_comp_keys:
+                continue
             val = (comps.get(key) or "").strip()
             if val:
                 safe_comp = self._normalize_safe_path(val, f"{key} component path")

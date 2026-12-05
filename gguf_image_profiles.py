@@ -383,11 +383,15 @@ def auto_discover_components(
     found: Dict[str, str] = {}
     search_roots = []
     if model_path and "\x00" not in str(model_path):
-        model_dir = os.path.dirname(os.path.abspath(model_path))
-        search_roots.append(model_dir)
-        parent_dir = os.path.dirname(model_dir)
-        if parent_dir and parent_dir != model_dir:
-            search_roots.append(parent_dir)
+        abs_p = os.path.abspath(model_path)
+        if os.path.isdir(abs_p):
+            search_roots.append(abs_p)
+        else:
+            model_dir = os.path.dirname(abs_p)
+            search_roots.append(model_dir)
+            parent_dir = os.path.dirname(model_dir)
+            if parent_dir and parent_dir != model_dir:
+                search_roots.append(parent_dir)
     if extra_dirs:
         for d in extra_dirs:
             if d and "\x00" not in str(d) and os.path.isdir(d) and d not in search_roots:
@@ -471,5 +475,10 @@ def auto_discover_components(
     t5 = pick(lambda f: ("t5xxl" in f or "t5-v1_1-xxl" in f or "t5_xxl" in f) and f.endswith((".gguf", ".safetensors")))
     if t5:
         found["t5xxl"] = t5
+
+    prof = IMAGE_PROFILES.get(profile_id)
+    if prof:
+        allowed = set(prof.required_components) | set(prof.optional_components)
+        found = {k: v for k, v in found.items() if k in allowed}
 
     return found

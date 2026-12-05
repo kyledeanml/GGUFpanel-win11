@@ -360,13 +360,28 @@ class GGUFReader:
         """Detects text-to-image diffusion family from GGUF metadata, tensor names, or filename."""
         raw_arch = str(self.metadata.get("general.architecture", "")).lower().strip()
         fname = os.path.basename(self.file_path).lower()
+        parent_dir = os.path.basename(os.path.dirname(self.file_path)).lower()
         t_joined = " ".join(self.tensor_names[:300])
 
+        # Exclude companion VAEs, autoencoders, and text encoders
+        if parent_dir in ("vae", "text_encoders", "clip", "encoders"):
+            return ""
+        if (
+            "vae" in fname
+            or fname in ("ae.safetensors", "ae.sft")
+            or "vae" in raw_arch
+            or raw_arch in ("ae", "flux.1-ae", "flux-ae")
+        ):
+            return ""
         # Exclude standalone text encoders & VLMs even if named similarly (e.g. Qwen3-4B, Qwen3VL-8B, T5, CLIP)
         if any(k in fname for k in ("t5", "clip_l", "clip_g", "mmproj", "instruct", "qwen2.5-vl", "qwen3-4b", "qwen3vl")):
             if "diffusion" not in fname and "image" not in fname and "flux" not in fname:
                 return ""
-        if raw_arch in ("llama", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "mistral", "phi3", "gemma2", "t5", "t5encoder"):
+        if raw_arch in (
+            "llama", "qwen2", "qwen2vl", "qwen3", "qwen3vl", "qwen3moe",
+            "mistral", "phi3", "gemma", "gemma2", "gemma3", "deepseek2",
+            "command-r", "t5", "t5encoder",
+        ):
             return ""
         if any(p in t_joined for p in ("blk.0.attn_q.weight", "encoder.block.0.layer", "text_model.encoder.layers")):
             if "double_blocks." not in t_joined and "joint_blocks." not in t_joined and "x_embedder." not in t_joined:
@@ -444,6 +459,43 @@ class GGUFReader:
         return ""
 
     @property
+    def companion_role(self) -> str:
+        """Returns companion component role ('vae', 'text_encoder', 'mmproj') if applicable, else ''."""
+        raw_arch = str(self.metadata.get("general.architecture", "")).lower().strip()
+        fname = os.path.basename(self.file_path).lower()
+        parent_dir = os.path.basename(os.path.dirname(self.file_path)).lower()
+        if "mmproj" in fname:
+            return "mmproj"
+        if (
+            parent_dir == "vae"
+            or "vae" in fname
+            or fname in ("ae.safetensors", "ae.sft")
+            or "vae" in raw_arch
+            or raw_arch in ("ae", "flux.1-ae", "flux-ae")
+        ):
+            return "vae"
+        if (
+            parent_dir in ("text_encoders", "clip", "encoders")
+            or raw_arch in ("t5", "t5encoder")
+            or any(k in fname for k in ("clip_l", "clip-l", "clip_g", "clip-g", "t5xxl", "t5-v1_1-xxl", "t5_xxl"))
+        ):
+            return "text_encoder"
+        return ""
+
+    @property
+    def is_companion_only(self) -> bool:
+        """True for VAEs, CLIP encoders, T5 encoders, and mmproj files that cannot run standalone."""
+        role = self.companion_role
+        if not role:
+            return False
+        if role in ("vae", "mmproj"):
+            return True
+        raw_arch = str(self.metadata.get("general.architecture", "")).lower().strip()
+        if raw_arch in ("t5", "t5encoder"):
+            return True
+        return not self.is_gguf
+
+    @property
     def image_profile(self) -> str:
         return self._infer_image_profile_from_tensors_and_name()
 
@@ -453,7 +505,11 @@ class GGUFReader:
 
     @property
     def modality(self) -> str:
-        return "image" if self.is_image_model else "llm"
+        if self.is_image_model:
+            return "image"
+        if self.is_companion_only:
+            return "companion"
+        return "llm"
 
     @property
     def architecture(self) -> str:

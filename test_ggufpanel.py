@@ -605,6 +605,104 @@ class TestSecurityAndIntegrityHardening(unittest.TestCase):
                 found = auto_discover_components("", "z-image-turbo", extra_dirs=[tmpdir])
                 self.assertNotIn("vae", found)
 
+    def test_mixed_models_folder_companion_isolation_and_vae_classification(self):
+        """Verify mixed T2I packs isolate companions per profile and VAEs/encoders are not misclassified."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            diff_dir = os.path.join(tmpdir, "diffusion_models")
+            vae_dir = os.path.join(tmpdir, "vae")
+            te_dir = os.path.join(tmpdir, "text_encoders")
+            os.makedirs(diff_dir)
+            os.makedirs(vae_dir)
+            os.makedirs(te_dir)
+
+            z_model = os.path.join(diff_dir, "z_image_turbo-Q5_0.gguf")
+            flux_model = os.path.join(diff_dir, "flux1-dev-Q4_K_S.gguf")
+            qwen_model = os.path.join(diff_dir, "qwen_image_2.1-Q4_K.gguf")
+            ae_vae = os.path.join(vae_dir, "ae.safetensors")
+            qwen_vae = os.path.join(vae_dir, "qwen_image_2.1_vae_bf16.safetensors")
+            clip_l = os.path.join(te_dir, "clip_l.safetensors")
+            t5_enc = os.path.join(te_dir, "t5-v1_1-xxl-encoder-Q4_K_M.gguf")
+            q3_4b = os.path.join(te_dir, "Qwen3-4B-Instruct-2507-Q4_K_M.gguf")
+            q3_vl = os.path.join(te_dir, "Qwen3VL-8B-Instruct-Q4_K_M.gguf")
+
+            for fp in (z_model, flux_model, qwen_model, ae_vae, qwen_vae, clip_l, t5_enc, q3_4b, q3_vl):
+                with open(fp, "wb") as f:
+                    f.write(b"test")
+
+            # Write valid safetensors header for qwen_image_2.1_vae_bf16.safetensors
+            hdr = json.dumps({"__metadata__": {"modelspec.architecture": "qwen_image_2.1_vae"}, "conv1.weight": {"dtype": "BF16", "shape": [16, 3]}}).encode("utf-8")
+            with open(qwen_vae, "wb") as f:
+                f.write(struct.pack("<Q", len(hdr)) + hdr)
+
+            r_qvae = GGUFReader(qwen_vae)
+            self.assertFalse(r_qvae.is_image_model)
+            self.assertTrue(r_qvae.is_companion_only)
+            self.assertEqual(r_qvae.companion_role, "vae")
+            self.assertEqual(r_qvae.modality, "companion")
+
+            # Z-Image-Turbo must ONLY discover vae + llm (not clip_l or t5xxl)
+            f_z = auto_discover_components(z_model, "z-image-turbo", extra_dirs=[tmpdir])
+            self.assertEqual(set(f_z.keys()), {"vae", "llm"})
+            self.assertEqual(f_z["vae"], ae_vae)
+            self.assertEqual(f_z["llm"], q3_4b)
+
+            # FLUX.1-dev must ONLY discover vae + clip_l + t5xxl (not llm)
+            f_flux = auto_discover_components(flux_model, "flux1-dev", extra_dirs=[tmpdir])
+            self.assertEqual(set(f_flux.keys()), {"vae", "clip_l", "t5xxl"})
+            self.assertEqual(f_flux["vae"], ae_vae)
+            self.assertEqual(f_flux["clip_l"], clip_l)
+            self.assertEqual(f_flux["t5xxl"], t5_enc)
+
+            # Qwen-Image-2.1 must ONLY discover vae + llm (not clip_l or t5xxl)
+            f_qwen = auto_discover_components(qwen_model, "qwen-image-2.1", extra_dirs=[tmpdir])
+            self.assertEqual(set(f_qwen.keys()), {"vae", "llm"})
+            self.assertEqual(f_qwen["vae"], qwen_vae)
+            self.assertEqual(f_qwen["llm"], q3_vl)
+
+            # build_sd_command must filter out stray keys not valid for the profile
+            engine = GGUFEngine()
+            cmd = engine.build_sd_command(
+                sd_cli_path="/usr/local/bin/sd-cli",
+                model_path=qwen_model,
+                profile_id="qwen-image-2.1",
+                prompt="test",
+                output_path="/tmp/out.png",
+                components={"vae": qwen_vae, "llm": q3_vl, "clip_l": clip_l, "t5xxl": t5_enc},
+            )
+            self.assertIn("--vae", cmd)
+            self.assertIn("--llm", cmd)
+            self.assertNotIn("--clip_l", cmd)
+            self.assertNotIn("--t5xxl", cmd)
+
+    def test_win11_all_image_profiles_selectable(self):
+        """Verify every ImageModelProfile applies defaults cleanly in GGUFpanelWindow on Windows."""
+        if sys.platform != "win32":
+            return
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QSettings
+        from PySide6.QtWidgets import QApplication
+        settings = QSettings("kyledeanml", "GGUFpanel")
+        prev_models = settings.value("models_directory")
+        prev_output = settings.value("output_directory")
+        app = QApplication.instance() or QApplication([])
+        win = ggufpanel.GGUFpanelWindow()
+        try:
+            for pid in IMAGE_PROFILES:
+                win._select_image_profile(pid, apply_defaults=True)
+                self.assertEqual(win.active_image_profile, pid)
+        finally:
+            win.engine.stop_all()
+            win.close()
+            app.processEvents()
+            if prev_models is None:
+                settings.remove("models_directory")
+            else:
+                settings.setValue("models_directory", prev_models)
+            if prev_output is None:
+                settings.remove("output_directory")
+            else:
+                settings.setValue("output_directory", prev_output)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

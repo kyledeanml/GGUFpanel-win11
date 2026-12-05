@@ -21,7 +21,7 @@ import urllib.request
 from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from PySide6.QtCore import QObject, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QSettings, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QAction,
     QColor,
@@ -451,12 +451,25 @@ class GGUFpanelWindow(QMainWindow):
         self._mode_updating = False
         self._is_streaming = False
 
-        default_models_dir = os.path.join(os.path.expanduser("~"), "Documents", "models")
-        if not os.path.isdir(default_models_dir):
-            alt_models = os.path.join(os.path.expanduser("~"), "models")
-            default_models_dir = alt_models if os.path.isdir(alt_models) else os.path.join(os.path.expanduser("~"), "Documents")
+        self._settings = QSettings("kyledeanml", "GGUFpanel")
+        saved_models_dir = str(self._settings.value("models_directory", "") or "").strip()
+        if saved_models_dir and os.path.isdir(saved_models_dir):
+            default_models_dir = os.path.abspath(saved_models_dir)
+        else:
+            default_models_dir = os.path.join(os.path.expanduser("~"), "Documents", "models")
+            if not os.path.isdir(default_models_dir):
+                alt_models = os.path.join(os.path.expanduser("~"), "models")
+                default_models_dir = alt_models if os.path.isdir(alt_models) else os.path.join(os.path.expanduser("~"), "Documents")
         self.models_directory = default_models_dir
-        self.output_directory = os.path.join(os.path.expanduser("~"), "Pictures", "GGUFpanel")
+        self._settings.setValue("models_directory", self.models_directory)
+
+        saved_output_dir = str(self._settings.value("output_directory", "") or "").strip()
+        self.output_directory = (
+            os.path.abspath(saved_output_dir)
+            if saved_output_dir
+            else os.path.join(os.path.expanduser("~"), "Pictures", "GGUFpanel")
+        )
+        self._settings.setValue("output_directory", self.output_directory)
 
         self._build_toolbar()
         self._build_main_area()
@@ -609,19 +622,29 @@ class GGUFpanelWindow(QMainWindow):
         bc_layout = QVBoxLayout(browser_card)
         bc_layout.setSpacing(6)
 
+        self.models_dir_label = QLabel(f"Folder: {self.models_directory}")
+        self.models_dir_label.setObjectName("ChatMeta")
+        self.models_dir_label.setWordWrap(True)
+        self.models_dir_label.setToolTip(self.models_directory)
+        bc_layout.addWidget(self.models_dir_label)
+
         filter_row = QHBoxLayout()
-        lbl_ft = QLabel("File Type:")
+        lbl_ft = QLabel("Filter:")
         lbl_ft.setObjectName("ChatMeta")
         self.type_filter_combo = QComboBox()
         self.type_filters = [
-            ("All Model Types", SUPPORTED_MODEL_EXTENSIONS),
-            ("GGUF (.gguf)", (".gguf",)),
-            ("SafeTensors (.safetensors)", (".safetensors",)),
-            ("PyTorch (.pt, .pth)", (".pt", ".pth")),
-            ("Binary Weights (.bin)", (".bin",)),
-            ("ONNX (.onnx)", (".onnx",)),
+            ("All Models & Companions", SUPPORTED_MODEL_EXTENSIONS, "all"),
+            ("Runnable Models (LLM + Image)", SUPPORTED_MODEL_EXTENSIONS, "runnable"),
+            ("LLM Chat Models", (".gguf",), "llm"),
+            ("Image Gen Models (T2I)", SUPPORTED_MODEL_EXTENSIONS, "image"),
+            ("Companion Files (VAE / Encoders)", SUPPORTED_MODEL_EXTENSIONS, "companion"),
+            ("GGUF (.gguf)", (".gguf",), "all"),
+            ("SafeTensors (.safetensors)", (".safetensors",), "all"),
+            ("PyTorch (.pt, .pth)", (".pt", ".pth"), "all"),
+            ("Binary Weights (.bin)", (".bin",), "all"),
+            ("ONNX (.onnx)", (".onnx",), "all"),
         ]
-        for label_text, _exts in self.type_filters:
+        for label_text, _exts, _role in self.type_filters:
             self.type_filter_combo.addItem(label_text)
         self.type_filter_combo.currentIndexChanged.connect(self.refresh_model_browser)
         filter_row.addWidget(lbl_ft)
@@ -629,8 +652,8 @@ class GGUFpanelWindow(QMainWindow):
         bc_layout.addLayout(filter_row)
 
         self.model_list_widget = QListWidget()
-        self.model_list_widget.setMinimumHeight(135)
-        self.model_list_widget.setMaximumHeight(200)
+        self.model_list_widget.setMinimumHeight(180)
+        self.model_list_widget.setMaximumHeight(280)
         self.model_list_widget.itemClicked.connect(self._on_model_list_clicked)
         bc_layout.addWidget(self.model_list_widget)
         sidebar_layout.addWidget(browser_card)
@@ -971,35 +994,94 @@ class GGUFpanelWindow(QMainWindow):
 
     def refresh_model_browser(self):
         self.model_list_widget.clear()
+        if hasattr(self, "models_dir_label"):
+            self.models_dir_label.setText(f"Folder: {self.models_directory}")
+            self.models_dir_label.setToolTip(self.models_directory)
+
         idx = self.type_filter_combo.currentIndex()
         if idx < 0 or idx >= len(self.type_filters):
             idx = 0
-        allowed_exts = self.type_filters[idx][1]
+        _label, allowed_exts, role_filter = self.type_filters[idx]
 
-        found_files: List[Tuple[str, str]] = []
+        entries: List[Tuple[int, str, str, str, str, str, str]] = []
         if os.path.isdir(self.models_directory):
             for root, _dirs, files in os.walk(self.models_directory):
                 for fname in sorted(files):
                     ext = os.path.splitext(fname)[1].lower()
-                    if ext in allowed_exts:
-                        found_files.append((fname, os.path.join(root, fname)))
+                    if ext not in allowed_exts:
+                        continue
+                    fpath = os.path.join(root, fname)
+                    try:
+                        st = os.stat(fpath)
+                        if not stat.S_ISREG(st.st_mode):
+                            continue
+                        sz_mb = st.st_size / (1024 ** 2)
+                        sz_txt = f"{sz_mb / 1024:.2f} GB" if sz_mb >= 1024 else f"{sz_mb:.0f} MB"
+                    except OSError:
+                        continue
 
-        if not found_files:
+                    tag = ext.upper().lstrip(".") or "MODEL"
+                    category = "llm"
+                    sort_group = 0
+                    tooltip = fpath
+                    try:
+                        reader = GGUFReader(fpath)
+                        if reader.is_image_model:
+                            tag = "T2I"
+                            category = "image"
+                            sort_group = 1
+                            prof_obj = IMAGE_PROFILES.get(reader.image_profile)
+                            prof_name = prof_obj.display_name if prof_obj else reader.image_profile
+                            tooltip = (
+                                f"{fpath}\nType: Image Diffusion ({prof_name})\n"
+                                f"Params: {reader.parameter_count} | Format: {reader.file_type_desc}"
+                            )
+                        elif reader.companion_role == "vae":
+                            tag = "VAE"
+                            category = "companion"
+                            sort_group = 3
+                            tooltip = (
+                                f"{fpath}\nType: Companion VAE (auto-paired with diffusion models)\n"
+                                f"Arch: {reader.architecture} | Format: {reader.file_type_desc}"
+                            )
+                        elif reader.companion_role in ("text_encoder", "mmproj"):
+                            tag = "ENC"
+                            category = "companion"
+                            sort_group = 2
+                            extra = " (also runnable as chat LLM)" if not reader.is_companion_only else " (companion encoder)"
+                            tooltip = (
+                                f"{fpath}\nType: Companion Text Encoder{extra}\n"
+                                f"Arch: {reader.architecture} | Params: {reader.parameter_count} | Format: {reader.file_type_desc}"
+                            )
+                        else:
+                            tag = "LLM" if reader.is_gguf else (ext.upper().lstrip(".") or "MODEL")
+                            category = "llm"
+                            sort_group = 0
+                            tooltip = (
+                                f"{fpath}\nType: Chat LLM ({reader.architecture})\n"
+                                f"Params: {reader.parameter_count} | Format: {reader.file_type_desc}"
+                            )
+                    except Exception:
+                        pass
+
+                    if role_filter == "runnable" and category not in ("llm", "image"):
+                        continue
+                    if role_filter in ("llm", "image", "companion") and category != role_filter:
+                        continue
+
+                    entries.append((sort_group, fname.lower(), fname, fpath, tag, sz_txt, tooltip))
+
+        if not entries:
             item = QListWidgetItem(f"No matching models in {self.models_directory}")
             item.setFlags(Qt.ItemFlag.NoItemFlags)
             self.model_list_widget.addItem(item)
             return
 
-        for fname, fpath in found_files:
-            ext = os.path.splitext(fname)[1].upper().lstrip(".")
-            try:
-                sz_mb = os.path.getsize(fpath) / (1024 ** 2)
-                sz_txt = f"{sz_mb / 1024:.2f} GB" if sz_mb >= 1024 else f"{sz_mb:.0f} MB"
-            except OSError:
-                sz_txt = ""
-            item = QListWidgetItem(f"[{ext}] {fname} ({sz_txt})")
+        entries.sort(key=lambda e: (e[0], e[1]))
+        for _grp, _low, fname, fpath, tag, sz_txt, tooltip in entries:
+            item = QListWidgetItem(f"[{tag}] {fname} ({sz_txt})")
             item.setData(Qt.ItemDataRole.UserRole, fpath)
-            item.setToolTip(fpath)
+            item.setToolTip(tooltip)
             self.model_list_widget.addItem(item)
 
     def _on_model_list_clicked(self, item: QListWidgetItem):
@@ -1010,8 +1092,11 @@ class GGUFpanelWindow(QMainWindow):
     def on_select_models_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Models Directory", self.models_directory)
         if folder:
-            self.models_directory = folder
+            self.models_directory = os.path.abspath(folder)
+            self._settings.setValue("models_directory", self.models_directory)
             self.refresh_model_browser()
+            if self.app_mode == "image":
+                self._auto_discover_image_components(notify=False)
 
     def on_open_file(self):
         exts = " ".join(f"*{e}" for e in SUPPORTED_MODEL_EXTENSIONS)
@@ -1040,7 +1125,9 @@ class GGUFpanelWindow(QMainWindow):
             self.meta_labels["Params"].setText(summary["Parameters"])
             self.meta_labels["Format"].setText(summary["Quantization"])
             self.meta_labels["Context"].setText(
-                "Diffusion" if self.current_reader.is_image_model else str(summary["Context Length"])
+                "Diffusion"
+                if self.current_reader.is_image_model
+                else ("Companion" if self.current_reader.is_companion_only else str(summary["Context Length"]))
             )
             self.meta_labels["Blocks"].setText(str(summary["Layers (Blocks)"]))
             self.meta_labels["File Size"].setText(summary["Size"])
@@ -1083,6 +1170,21 @@ class GGUFpanelWindow(QMainWindow):
                     f"• **Backend (`sd-cli`)**: {sd_status}\n"
                     f"• **Companion Files**:\n{comp_summary}\n\n"
                     f"Type an image prompt below and press **Enter** to generate!"
+                )
+            elif self.current_reader.is_companion_only:
+                role_names = {
+                    "vae": "VAE Autoencoder",
+                    "text_encoder": "Text Encoder",
+                    "mmproj": "Vision Projector (mmproj)",
+                }
+                role_label = role_names.get(self.current_reader.companion_role, "Companion Component")
+                self.status_gpu_label.setText(f"Companion File: {role_label}")
+                self._add_system_message(
+                    f"Inspected Companion File: **{summary['Filename']}**\n\n"
+                    f"• **Role**: {role_label}\n"
+                    f"• **Architecture**: {summary['Architecture']}\n"
+                    f"• **Parameters**: {summary['Parameters']}  |  **Format**: {summary['Quantization']}\n\n"
+                    f"ℹ️ This file is automatically paired by GGUFpanel when you select a **[T2I]** diffusion model in the Model Files Browser."
                 )
             else:
                 self.set_mode("llm")
@@ -1172,17 +1274,27 @@ class GGUFpanelWindow(QMainWindow):
         self._update_component_visibility()
 
         if apply_defaults:
+            self.img_width_spin.setValue(prof.default_width)
+            self.img_height_spin.setValue(prof.default_height)
+            for r_idx, (_r_lbl, r_w, r_h) in enumerate(self._res_presets):
+                if r_w == prof.default_width and r_h == prof.default_height:
+                    self.img_res_combo.blockSignals(True)
+                    self.img_res_combo.setCurrentIndex(r_idx)
+                    self.img_res_combo.blockSignals(False)
+                    break
             self.img_steps_spin.setValue(prof.default_steps)
             self.img_cfg_spin.setValue(prof.default_cfg)
             if prof.default_sampler in self._samplers:
                 self.img_sampler_combo.setCurrentIndex(self._samplers.index(prof.default_sampler))
-            self.chk_clip_on_cpu.setChecked(prof.recommend_clip_on_cpu)
-            self.chk_offload_cpu.setChecked(prof.recommend_offload_to_cpu)
-            self.chk_vae_tiling.setChecked(prof.recommend_vae_tiling)
+            self.chk_clip_on_cpu.setChecked(prof.default_clip_on_cpu)
+            self.chk_offload_cpu.setChecked(prof.default_offload_to_cpu)
+            self.chk_vae_tiling.setChecked(prof.default_vae_tiling)
+            self.chk_flash_attn.setChecked(prof.default_flash_attn)
 
     def _on_image_profile_changed(self, idx: int):
         if 0 <= idx < len(self._img_profile_ids):
             self._select_image_profile(self._img_profile_ids[idx], apply_defaults=True)
+            self._auto_discover_image_components(notify=False)
 
     def _update_component_visibility(self):
         prof = IMAGE_PROFILES.get(self.active_image_profile)
@@ -1211,10 +1323,13 @@ class GGUFpanelWindow(QMainWindow):
             self._set_component_path(comp_key, path)
 
     def _auto_discover_image_components(self, notify: bool = False) -> Dict[str, str]:
-        found = auto_discover_components(self.models_directory, self.active_image_profile)
-        for k, v in found.items():
-            if v:
-                self._set_component_path(k, v)
+        found = auto_discover_components(
+            self.current_model_path or "",
+            self.active_image_profile,
+            extra_dirs=[self.models_directory],
+        )
+        for comp_key in self.comp_rows.keys():
+            self._set_component_path(comp_key, found.get(comp_key, ""))
         if notify:
             if found:
                 summary = "\n".join(f"• **{COMPONENT_LABELS.get(k, k)}**: `{os.path.basename(v)}`" for k, v in found.items())
@@ -1232,17 +1347,20 @@ class GGUFpanelWindow(QMainWindow):
     def _on_select_output_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "Select Output Folder", self.output_directory)
         if folder:
-            self.output_directory = folder
+            self.output_directory = os.path.abspath(folder)
+            self._settings.setValue("output_directory", self.output_directory)
 
     def on_load_context_files(self):
-        all_exts = " ".join(
-            f"*{e}" for cat in SUPPORTED_CONTEXT_CATEGORIES.values() for e in cat
-        )
+        filter_parts = [
+            f"{label} ({' '.join(patterns)})"
+            for label, patterns in SUPPORTED_CONTEXT_CATEGORIES
+        ]
+        filter_parts.append("All Files (*.*)")
         paths, _ = QFileDialog.getOpenFileNames(
             self,
             "Load Context Files",
             os.path.expanduser("~"),
-            f"Supported Context Files ({all_exts});;All Files (*.*)",
+            ";;".join(filter_parts),
         )
         for p in paths:
             self.add_context_file(p)
@@ -1586,12 +1704,17 @@ class GGUFpanelWindow(QMainWindow):
 
             self._ui_call(show_err)
 
+        active_components = dict(self.image_components)
+        if prof:
+            allowed_keys = set(prof.required_components) | set(prof.optional_components)
+            active_components = {k: v for k, v in active_components.items() if k in allowed_keys and (v or "").strip()}
+
         self.engine.generate_image(
             model_path=self.current_model_path,
             profile_id=self.active_image_profile,
             prompt=prompt_text,
             output_path=out_path,
-            components=dict(self.image_components),
+            components=active_components,
             negative_prompt=neg_prompt,
             width=width,
             height=height,
